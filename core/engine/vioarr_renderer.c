@@ -22,19 +22,8 @@
  *   using Mesa3D with either the soft-renderer or llvmpipe render for improved performance.
  */
 
-#ifdef VIOARR_BACKEND_NANOVG
-#include <glad.h>
-#include "backend/backend.h"
-#include "backend/nanovg/nanovg_gl.h"
-#endif
-
-#ifdef VIOARR_BACKEND_BLEND2D
-#include <blend2d.h>
-#endif
-
 #include <list.h>
-#include "vioarr_buffer.h"
-#include "vioarr_engine.h"
+#include "vioarr_canvas.h"
 #include "vioarr_renderer.h"
 #include "vioarr_screen.h"
 #include "vioarr_surface.h"
@@ -44,53 +33,84 @@
 #include <threads.h>
 
 typedef struct vioarr_renderer {
-#ifdef VIOARR_BACKEND_NANOVG
-    vcontext_t*      context;
-#endif
+    vioarr_canvas_t* canvas;
     vioarr_screen_t* screen;
     int              width;
     int              height;
     int              scale;
     int              rotation;
-    float            pixel_ratio;
-    mtx_t            lock;
+    mtx_t            cleanup_lock; // guards the list, and is never held while a frame is drawn
     list_t           cleanup_list;
 } vioarr_renderer_t;
 
 vioarr_renderer_t* vioarr_renderer_create(vioarr_screen_t* screen, int width, int height)
 {
     vioarr_renderer_t* renderer;
-    int                screenWidth  = vioarr_region_width(vioarr_screen_region(screen));
-    
+
     renderer = (vioarr_renderer_t*)malloc(sizeof(vioarr_renderer_t));
     if (!renderer) {
         return NULL;
     }
 
-#ifdef VIOARR_BACKEND_NANOVG
-    vioarr_utils_trace(VISTR("[vioarr_renderer_create] creating nvg context"));
-#ifdef __VIOARR_CONFIG_RENDERER_MSAA
-	renderer->context = nvgCreateGL3(NVG_ANTIALIAS | NVG_STENCIL_STROKES | NVG_DEBUG);
-#else
-	renderer->context = nvgCreateGL3(NVG_STENCIL_STROKES | NVG_DEBUG);
-#endif
-    if (!renderer->context) {
-        vioarr_utils_error(VISTR("[vioarr_renderer_create] failed to create the nvg context"));
+    vioarr_utils_trace(VISTR("[vioarr_renderer_create] creating the canvas"));
+    renderer->canvas = vioarr_canvas_create();
+    if (!renderer->canvas) {
+        vioarr_utils_error(VISTR("[vioarr_renderer_create] failed to create the canvas"));
         free(renderer);
         return NULL;
     }
-#endif
 
-    renderer->screen      = screen;
-    renderer->width       = width;
-    renderer->height      = height;
-    renderer->pixel_ratio = (float)width / (float)screenWidth;
-    renderer->scale       = 1;
-    renderer->rotation    = 0;
-    mtx_init(&renderer->lock, mtx_plain);
+    if (mtx_init(&renderer->cleanup_lock, mtx_plain) != thrd_success) {
+        vioarr_utils_error(VISTR("[vioarr_renderer_create] failed to create the lock"));
+        vioarr_canvas_destroy(renderer->canvas);
+        free(renderer);
+        return NULL;
+    }
+
+    renderer->screen   = screen;
+    renderer->width    = width;
+    renderer->height   = height;
+    renderer->scale    = 1;
+    renderer->rotation = 0;
     list_construct(&renderer->cleanup_list);
     
     return renderer;
+}
+
+static void cleanup_entry(element_t* item, void* context)
+{
+    vioarr_renderer_t* renderer = context;    
+    vioarr_surface_free(renderer->canvas, item->value);
+    free(item);
+}
+
+/**
+ * Frees the surfaces that were queued. The list is taken first, so that the lock is not held
+ * while GL is called.
+ */
+static void __free_queued_surfaces(vioarr_renderer_t* renderer)
+{
+    list_t queued;
+
+    mtx_lock(&renderer->cleanup_lock);
+    queued = renderer->cleanup_list;
+    list_construct(&renderer->cleanup_list);
+    mtx_unlock(&renderer->cleanup_lock);
+
+    list_clear(&queued, cleanup_entry, renderer);
+}
+
+void vioarr_renderer_destroy(vioarr_renderer_t* renderer)
+{
+    if (!renderer) {
+        return;
+    }
+
+    // the surfaces have textures of the canvas, so they are freed before it
+    __free_queued_surfaces(renderer);
+    vioarr_canvas_destroy(renderer->canvas);
+    mtx_destroy(&renderer->cleanup_lock);
+    free(renderer);
 }
 
 void vioarr_renderer_set_scale(vioarr_renderer_t* renderer, int scale)
@@ -127,39 +147,6 @@ int vioarr_renderer_rotation(vioarr_renderer_t* renderer)
     return renderer->rotation;
 }
 
-#ifdef VIOARR_BACKEND_NANOVG
-int get_nvg_format(vioarr_buffer_t* buffer)
-{
-    switch (vioarr_buffer_format(buffer)) {
-        case WM_PIXEL_FORMAT_A8R8G8B8: return NVG_TEXTURE_RGBA;
-        case WM_PIXEL_FORMAT_A8B8G8R8: return NVG_TEXTURE_BGRA;
-        case WM_PIXEL_FORMAT_X8R8G8B8: return NVG_TEXTURE_RGBX;
-        case WM_PIXEL_FORMAT_X8B8G8R8: return -1;
-        case WM_PIXEL_FORMAT_R8G8B8A8: return NVG_TEXTURE_ARGB;
-        case WM_PIXEL_FORMAT_B8G8R8A8: return NVG_TEXTURE_ABGR;
-    }
-    return -1;
-}
-
-int get_nvg_flags(vioarr_buffer_t* buffer)
-{
-    unsigned int bufferFlags = vioarr_buffer_flags(buffer);
-    int          nvgFlags = 0;
-
-    if (bufferFlags & 0x1) {
-        nvgFlags |= NVG_IMAGE_FLIPY;
-    }
-
-    switch (vioarr_buffer_format(buffer)) {
-        case WM_PIXEL_FORMAT_X8R8G8B8: nvgFlags |= NVG_IMAGE_PREMULTIPLIED; break;
-        case WM_PIXEL_FORMAT_X8B8G8R8: nvgFlags |= NVG_IMAGE_PREMULTIPLIED; break;
-        default: break;
-    }
-
-    return nvgFlags;
-}
-#endif
-
 void vioarr_renderer_queue_cleanup(vioarr_renderer_t* renderer, vioarr_surface_t* surface)
 {
     element_t* item;
@@ -169,20 +156,17 @@ void vioarr_renderer_queue_cleanup(vioarr_renderer_t* renderer, vioarr_surface_t
     }
 
     item = malloc(sizeof(element_t));
+    if (!item) {
+        // the draw thread may still use the surface, so it can not be freed here
+        vioarr_utils_error(VISTR("[vioarr_renderer_queue_cleanup] out of memory, a surface is not freed"));
+        return;
+    }
     item->key = NULL;
     item->value = surface;
 
-    mtx_lock(&renderer->lock);
+    mtx_lock(&renderer->cleanup_lock);
     list_append(&renderer->cleanup_list, item);
-    mtx_unlock(&renderer->lock);
-    vioarr_engine_request_redraw();
-}
-
-static void cleanup_entry(element_t* item, void* context)
-{
-    vioarr_renderer_t* renderer = context;    
-    vioarr_surface_free(renderer->context, item->value);
-    free(item);
+    mtx_unlock(&renderer->cleanup_lock);
 }
 
 void vioarr_renderer_render(vioarr_renderer_t* renderer)
@@ -192,40 +176,28 @@ void vioarr_renderer_render(vioarr_renderer_t* renderer)
     vioarr_region_t* drawRegion = vioarr_screen_region(renderer->screen);
     int              level;
     
-#ifdef VIOARR_BACKEND_NANOVG
-    glViewport(0, 0, renderer->width, renderer->height);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-    
-    mtx_lock(&renderer->lock);
-    nvgBeginFrame(renderer->context, 
-        vioarr_region_width(drawRegion), 
-        vioarr_region_height(drawRegion), 
-        renderer->pixel_ratio
+    vioarr_canvas_begin_frame(renderer->canvas,
+        renderer->width,
+        renderer->height,
+        vioarr_region_width(drawRegion),
+        vioarr_region_height(drawRegion)
     );
-#endif
-
-#ifdef VIOARR_BACKEND_BLEND2D
-    BLContextCore context;
-    blContextInitAs(&context, img, NULL);
-#endif
 
     // cleanup all resources queued before starting
-    list_clear(&renderer->cleanup_list, cleanup_entry, renderer);
+    __free_queued_surfaces(renderer);
 
     vioarr_manager_render_start(&surfaces);
     for (level = 0; level < SURFACE_LEVELS; level++) {
         _foreach(i, &surfaces[level]) {
             vioarr_surface_t* surface = i->value;
             if (vioarr_region_intersects(drawRegion, vioarr_surface_region(surface))) {
-                vioarr_surface_render(renderer->context, surface);
+                vioarr_surface_render(renderer->canvas, surface, 0, 0);
             }
         }
     }
     vioarr_manager_render_end();
     
-#ifdef VIOARR_BACKEND_NANOVG
-    nvgEndFrame(renderer->context);
-    mtx_unlock(&renderer->lock);
-#endif
+    if (vioarr_canvas_end_frame(renderer->canvas)) {
+        vioarr_utils_error(VISTR("[vioarr_renderer_render] the frame may be incomplete"));
+    }
 }

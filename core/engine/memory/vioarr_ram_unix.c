@@ -56,7 +56,7 @@ int vioarr_memory_create_pool(int client, uint32_t id, key_t handle, size_t size
 
     pool->client     = client;
     pool->id         = id;
-    pool->references = ATOMIC_VAR_INIT(1);
+    atomic_init(&pool->references, 1);
     pool->pool_key   = handle;
     pool->size       = size;
 

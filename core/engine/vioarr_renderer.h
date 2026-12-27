@@ -31,11 +31,26 @@ typedef struct vioarr_renderer vioarr_renderer_t;
 typedef struct vioarr_surface  vioarr_surface_t;
 
 vioarr_renderer_t* vioarr_renderer_create(vioarr_screen_t*, int width, int height);
+
+/**
+ * Frees the renderer, the surfaces that wait to be freed, and everything that was made with GL.
+ * The GL context must be current. The textures of surfaces that still exist are freed as well,
+ * so such a surface may only be freed after this, without a canvas. The renderer may be NULL.
+ */
+void               vioarr_renderer_destroy(vioarr_renderer_t*);
+
 void               vioarr_renderer_set_scale(vioarr_renderer_t*, int);
 void               vioarr_renderer_set_rotation(vioarr_renderer_t*, int);
 int                vioarr_renderer_scale(vioarr_renderer_t*);
 int                vioarr_renderer_rotation(vioarr_renderer_t*);
+
+/**
+ * Keeps a surface until the start of the next frame, which frees it. Any thread may call this,
+ * and it does not wait for a frame that is being drawn. vioarr_engine_queue_cleanup is the call
+ * for everyone else, as it knows whether the renderer still exists.
+ */
 void               vioarr_renderer_queue_cleanup(vioarr_renderer_t*, vioarr_surface_t*);
+
 void               vioarr_renderer_render(vioarr_renderer_t*);
 
 #endif //!__VIOARR_RENDERER_H__

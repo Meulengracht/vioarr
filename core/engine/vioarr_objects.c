@@ -44,7 +44,7 @@ typedef struct vioarr_object {
     element_t           link;
 } vioarr_object_t;
  
-static _Atomic(uint32_t) object_id = ATOMIC_VAR_INIT(SERVER_ID_START);
+static _Atomic(uint32_t) object_id = SERVER_ID_START;
 static list_t            objects   = LIST_INIT;
  
 static uint32_t vioarr_utils_get_object_id(void)

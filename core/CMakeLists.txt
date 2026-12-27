@@ -13,7 +13,6 @@ endmacro()
 
 include_directories (
     ${VIOARR_PROTOCOL_DIRECTORY}
-    ${CMAKE_CURRENT_BINARY_DIR}/../libs/glad/include/glad
     ${PROJECT_SOURCE_DIR}/libs/common/include
 )
 
@@ -27,10 +26,6 @@ set (GENERATED_SOURCES
     ${VIOARR_PROTOCOL_DIRECTORY}/wm_pointer_service_server.c
     ${VIOARR_PROTOCOL_DIRECTORY}/wm_keyboard_service_server.c
 )
-
-if (MOLLENOS)
-    set (GENERATED_SOURCES ${GENERATED_SOURCES} ${VIOARR_PROTOCOL_DIRECTORY}/ctt_input_service_client.c)
-endif ()
 
 set_source_files_properties ( ${GENERATED_SOURCES} PROPERTIES GENERATED TRUE )
 
@@ -49,38 +44,34 @@ elseif (UNIX)
         engine/screen/vioarr_screen_glfw.c
     )
 elseif (MOLLENOS)
-    add_definitions(-DVIOARR_REVERSE_FB_BLIT -DGL_GLEXT_PROTOTYPES)
     add_definitions(-Wall -Wextra -Wno-unused-function)
-
-    if ("$ENV{VALI_ARCH}" STREQUAL "amd64")
-        set (CMAKE_ASM_NASM_OBJECT_FORMAT win64)
-        add_sources(engine/screen/vioarr_screen_amd64.s)
-        set_source_files_properties(engine/screen/vioarr_screen_amd64.s PROPERTIES LANGUAGE ASM_NASM)
-    elseif ("$ENV{VALI_ARCH}" STREQUAL "i386")
-        set (CMAKE_ASM_NASM_OBJECT_FORMAT win32)
-        add_sources(engine/screen/vioarr_screen_i386.s)
-        set_source_files_properties(engine/screen/vioarr_screen_i386.s PROPERTIES LANGUAGE ASM_NASM)
-    endif()
-    set (CMAKE_ASM_NASM_COMPILE_OBJECT "<CMAKE_ASM_NASM_COMPILER> <INCLUDES> \
-      <FLAGS> -f ${CMAKE_ASM_NASM_OBJECT_FORMAT} -o <OBJECT> <SOURCE>")
-    set (CMAKE_ASM_NASM_FLAGS "-Xvc -D$ENV{VALI_ARCH} -D__$ENV{VALI_ARCH}__ -DVIOARR_REVERSE_FB_BLIT")
-
     add_sources (
+        vioarr_server.c
         engine/core/vioarr_engine_vali.c
         engine/memory/vioarr_ram_vali.c
-        engine/screen/vioarr_screen_osmesa.c
-        vioarr_hid.c
+        engine/screen/vioarr_display_vali.c
+        engine/screen/vioarr_screen_egl.c
     )
+
+    # the display session and the search for the display driver
+    set (GENERATED_SOURCES ${GENERATED_SOURCES}
+        ${VIOARR_PROTOCOL_DIRECTORY}/ctt_display_service_client.c
+        ${VIOARR_PROTOCOL_DIRECTORY}/sys_device_service_client.c
+    )
+    set_source_files_properties (${GENERATED_SOURCES} PROPERTIES GENERATED TRUE)
 endif ()
 
-# setup some configuration parameters for the build
-add_definitions(-DVIOARR_BACKEND_NANOVG -DNANOVG_GL3_IMPLEMENTATION -DFONS_USE_FREETYPE)
+if (VIOARR_SCREEN STREQUAL "GLFW")
+    include_directories (${CMAKE_CURRENT_BINARY_DIR}/../libs/glad/include/glad)
+else ()
+    include_directories (SYSTEM ${VIOARR_MESA_SOURCE}/include)
+    add_definitions(-DVIOARR_SCREEN_EGL -DVIOARR_GL_ES)
+endif ()
 
 # add the protocol sources that handles communication
 add_sources (
     ${GENERATED_SOURCES}
 
-    vioarr.c
     vioarr_surface.c
     vioarr_screen.c
     vioarr_pointer.c
@@ -91,8 +82,8 @@ add_sources (
 
 # add the engine sources
 add_sources (
-    engine/backend/nanovg/nanovg.c
     engine/vioarr_buffer.c
+    engine/vioarr_canvas.c
     engine/vioarr_input.c
     engine/vioarr_manager.c
     engine/vioarr_objects.c
@@ -102,12 +93,34 @@ add_sources (
     engine/vioarr_utils.c
 )
 
-add_executable(vioarr ${SRCS})
-add_dependencies(vioarr glad wm_server_service)
+# The server is a library, and the entry file makes it a program
+add_library(vioarr-server STATIC ${SRCS})
+add_dependencies(vioarr-server wm_server_service)
 if (MOLLENOS)
-    add_dependencies(vioarr os_client_service)
+    add_dependencies(vioarr-server os_client_service)
 endif ()
-target_link_libraries(vioarr common ${GRACHT_LIBRARY} glad ${LIBS})
+if (VIOARR_SCREEN STREQUAL "GLFW")
+    # the header of the loader is generated
+    set (GL_LOADER glad)
+    add_dependencies(vioarr-server glad)
+endif ()
+
+if (MOLLENOS)
+    set (VIOARR_DEFAULT_ENTRY ${CMAKE_CURRENT_SOURCE_DIR}/vioarr_vali.c)
+else ()
+    set (VIOARR_DEFAULT_ENTRY ${CMAKE_CURRENT_SOURCE_DIR}/vioarr.c)
+endif ()
+set (VIOARR_SERVER_ENTRY ${VIOARR_DEFAULT_ENTRY} CACHE FILEPATH "Source file with the entry point of the server")
+
+add_executable(vioarr ${VIOARR_SERVER_ENTRY})
+add_dependencies(vioarr wm_server_service)
+# an entry outside of this directory includes the headers of the engine as this directory does
+target_include_directories(vioarr PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(vioarr vioarr-server common ${GRACHT_LIBRARY} ${GL_LOADER} ${LIBS})
+if (MOLLENOS)
+    # the server is a service, which has another entry of the C runtime than a console program
+    target_link_options(vioarr PRIVATE -Wl,-entry:__CrtServiceEntry)
+endif ()
 
 # Setup install targets for vioarr
 install(TARGETS vioarr

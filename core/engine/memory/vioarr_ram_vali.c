@@ -24,21 +24,34 @@
 
 #include "../vioarr_memory.h"
 #include "../vioarr_objects.h"
-#include <os/dmabuf.h>
+#include "../vioarr_utils.h"
 #include <os/mollenos.h>
+#include <os/shm.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 
 typedef struct vioarr_memory_pool {
-    int                   client;
-    uint32_t              id;
-    _Atomic(int)          references;
-    struct dma_attachment attachment;
+    int          client;
+    uint32_t     id;
+    _Atomic(int) references;
+    OSHandle_t   attachment;
 } vioarr_memory_pool_t;
 
-int vioarr_memory_create_pool(int client, uint32_t id, UUId_t handle, size_t size, vioarr_memory_pool_t** poolOut)
+/**
+ * Lets go of the shared memory, which also removes the mapping.
+ */
+static void __release_attachment(OSHandle_t* attachment)
+{
+    oserr_t status = SHMRelease(attachment);
+    if (status != OS_EOK) {
+        vioarr_utils_error(VISTR("[vioarr_memory] failed to release shared memory, status %u"), status);
+    }
+}
+
+int vioarr_memory_create_pool(int client, uint32_t id, mhandle_t handle, size_t size, vioarr_memory_pool_t** poolOut)
 {
     vioarr_memory_pool_t*  pool;
-    OsStatus_t             osStatus;
+    oserr_t                status;
     
     if (!size) {
         return -1;
@@ -49,24 +62,27 @@ int vioarr_memory_create_pool(int client, uint32_t id, UUId_t handle, size_t siz
         return -1;
     }
 
-    osStatus = dma_attach(handle, &pool->attachment);
-    if (osStatus != OsSuccess) {
+    status = SHMAttach(handle, &pool->attachment);
+    if (status != OS_EOK) {
+        vioarr_utils_error(VISTR("[vioarr_memory] failed to attach to shared memory %u, status %u"), handle, status);
         free(pool);
-        OsStatusToErrno(osStatus);
+        OsErrToErrNo(status);
         return -1;
     }
     
-    osStatus = dma_attachment_map(&pool->attachment, 0);
-    if (osStatus != OsSuccess) {
-        dma_detach(&pool->attachment);
+    // the server only reads the pixels of a client
+    status = SHMMap(&pool->attachment, 0, size, SHM_ACCESS_READ);
+    if (status != OS_EOK) {
+        vioarr_utils_error(VISTR("[vioarr_memory] failed to map shared memory %u, status %u"), handle, status);
+        __release_attachment(&pool->attachment);
         free(pool);
-        OsStatusToErrno(osStatus);
+        OsErrToErrNo(status);
         return -1;
     }
     
     pool->client     = client;
     pool->id         = id;
-    pool->references = ATOMIC_VAR_INIT(1);
+    atomic_init(&pool->references, 1);
     
     *poolOut = pool;
     return 0;
@@ -98,8 +114,7 @@ int vioarr_memory_destroy_pool(vioarr_memory_pool_t* pool)
     references = atomic_fetch_sub(&pool->references, 1);
     if (references == 1) {
         vioarr_objects_remove_object(pool->client, pool->id);
-        dma_attachment_unmap(&pool->attachment);
-        dma_detach(&pool->attachment);
+        __release_attachment(&pool->attachment);
         free(pool);
     }
     return 0;
@@ -113,12 +128,12 @@ uint32_t vioarr_memory_pool_id(vioarr_memory_pool_t* pool)
     return pool->id;
 }
 
-UUId_t vioarr_memory_pool_handle(vioarr_memory_pool_t* pool)
+mhandle_t vioarr_memory_pool_handle(vioarr_memory_pool_t* pool)
 {
     if (!pool) {
         return UUID_INVALID;
     }
-    return pool->attachment.handle;
+    return pool->attachment.ID;
 }
 
 void* vioarr_memory_pool_data(vioarr_memory_pool_t* pool, int index, size_t size)
@@ -129,10 +144,10 @@ void* vioarr_memory_pool_data(vioarr_memory_pool_t* pool, int index, size_t size
         return NULL;
     }
     
-    if (index < 0 || ((size_t)index + size) > pool->attachment.length) {
+    if (index < 0 || ((size_t)index + size) > SHMBufferLength(&pool->attachment)) {
         return NULL;
     }
     
-    pointer = (uint8_t*)pool->attachment.buffer;
+    pointer = (uint8_t*)SHMBuffer(&pool->attachment);
     return (void*)&pointer[index];
 }

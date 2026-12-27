@@ -39,6 +39,9 @@
 #include <stdlib.h>
 #include <keycodes.h>
 
+// The refresh rate of a monitor that does not tell it, in millihertz
+#define DEFAULT_REFRESH_RATE 60000U
+
 typedef struct vioarr_screen {
     uint32_t           id;
     GLFWwindow*        context;
@@ -66,7 +69,8 @@ vioarr_screen_t* vioarr_screen_create(video_output_t* video)
 
     screen = malloc(sizeof(vioarr_screen_t));
     if (!screen) {
-        goto error;
+        glfwTerminate();
+        return NULL;
     }
     memset(screen, 0, sizeof(vioarr_screen_t));
 
@@ -92,7 +96,7 @@ vioarr_screen_t* vioarr_screen_create(video_output_t* video)
     }
     
     glfwGetWindowSize(screen->context, &windowWidth, &windowHeight);
-    glfwGetFramebufferSize(screen->context, &fbWidth, &fbHeight);
+    vioarr_screen_framebuffer_size(screen, &fbWidth, &fbHeight);
     vioarr_utils_trace(VISTR("[vioarr] [screen] [create] screen [%i, %i]"), windowWidth, windowHeight);
     vioarr_region_add(screen->dimensions, 0, 0, windowWidth, windowHeight);
     
@@ -106,7 +110,10 @@ vioarr_screen_t* vioarr_screen_create(video_output_t* video)
     glfwSetInputMode(screen->context, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
 
     // Set the newly created context as current for now. We must have one pretty quickly
-    glfwMakeContextCurrent(screen->context);
+    if (vioarr_screen_make_current(screen)) {
+        vioarr_utils_error(VISTR("[vioarr] [screen] [create] failed to make the gl context current"));
+        goto error;
+    }
     
     vioarr_utils_trace(VISTR("[vioarr] [screen] [create] loading gl extensions"));
     status = gladLoadGLLoader((GLADloadproc)glfwGetProcAddress, 0, 0);
@@ -140,11 +147,23 @@ error:
         free(screen->dimensions);
     }
 
-    if (screen) {
-        free(screen);
-    }
+    free(screen);
     glfwTerminate();
     return NULL;
+}
+
+void vioarr_screen_destroy(vioarr_screen_t* screen)
+{
+    if (!screen) {
+        return;
+    }
+
+    // the renderer calls GL, so the window must still be there
+    vioarr_objects_remove_object(-1, screen->id);
+    vioarr_renderer_destroy(screen->renderer);
+    glfwDestroyWindow(screen->context);
+    free(screen->dimensions);
+    free(screen);
 }
 
 void vioarr_screen_set_scale(vioarr_screen_t* screen, int scale)
@@ -244,10 +263,36 @@ int vioarr_screen_valid(vioarr_screen_t* screen)
     return screen != NULL && glfwWindowShouldClose(screen->context) == 0;
 }
 
-void vioarr_screen_frame(vioarr_screen_t* screen)
+int vioarr_screen_make_current(vioarr_screen_t* screen)
 {
-    vioarr_renderer_render(screen->renderer);
+    if (!screen) {
+        return -1;
+    }
+
+    // the call has no result, so ask which context is current afterwards
+    glfwMakeContextCurrent(screen->context);
+    return glfwGetCurrentContext() == screen->context ? 0 : -1;
+}
+
+void vioarr_screen_framebuffer_size(vioarr_screen_t* screen, int* widthOut, int* heightOut)
+{
+    glfwGetFramebufferSize(screen->context, widthOut, heightOut);
+}
+
+enum vioarr_show_result vioarr_screen_show(vioarr_screen_t* screen)
+{
+    // the call has no result
     glfwSwapBuffers(screen->context);
+    return VIOARR_SHOW_OK;
+}
+
+unsigned int vioarr_screen_refresh_rate(vioarr_screen_t* screen)
+{
+    const GLFWvidmode* mode = glfwGetVideoMode(screen->monitor);
+    if (!mode || mode->refreshRate <= 0) {
+        return DEFAULT_REFRESH_RATE;
+    }
+    return (unsigned int)mode->refreshRate * 1000U;
 }
 
 static void glfw_mouse_callback(GLFWwindow* window, double xpos, double ypos)

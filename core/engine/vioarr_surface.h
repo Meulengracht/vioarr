@@ -25,18 +25,25 @@
 #ifndef __VIOARR_SURFACE_H__
 #define __VIOARR_SURFACE_H__
 
-#include "backend/backend.h"
 #include <stdint.h>
 
 typedef struct vioarr_surface vioarr_surface_t;
 typedef struct vioarr_screen  vioarr_screen_t;
 typedef struct vioarr_buffer  vioarr_buffer_t;
+typedef struct vioarr_canvas  vioarr_canvas_t;
 typedef struct vioarr_region  vioarr_region_t;
 enum wm_surface_edge;
 
 int               vioarr_surface_create(int, uint32_t, vioarr_screen_t*, int, int, int, int, vioarr_surface_t**);
 void              vioarr_surface_destroy(vioarr_surface_t*);
-void              vioarr_surface_free(vcontext_t*, vioarr_surface_t*);
+
+/**
+ * Frees a surface and its textures. Only the thread that draws may call this while the canvas
+ * exists. After the canvas is gone the textures are gone with it. The canvas is then NULL, any
+ * thread may call this, and GL is not called.
+ */
+void              vioarr_surface_free(vioarr_canvas_t*, vioarr_surface_t*);
+
 void              vioarr_surface_set_buffer(vioarr_surface_t*, vioarr_buffer_t*);
 void              vioarr_surface_set_drop_shadow(vioarr_surface_t*, int x, int y, int width, int height);
 void              vioarr_surface_set_input_region(vioarr_surface_t*, int x, int y, int width, int height);
@@ -66,6 +73,10 @@ int               vioarr_surface_visible(vioarr_surface_t*);
 int  vioarr_surface_add_child(vioarr_surface_t*, vioarr_surface_t*, int, int);
 void vioarr_surface_set_position(vioarr_surface_t*, int, int);
 
-void vioarr_surface_render(vcontext_t*, vioarr_surface_t*);
+/**
+ * Draws the surface and its children. The origin is the place on the screen that the position
+ * of the surface is relative to. It is 0, 0 for a surface without a parent.
+ */
+void vioarr_surface_render(vioarr_canvas_t*, vioarr_surface_t*, int originX, int originY);
 
 #endif //!__VIOARR_SURFACE_H__

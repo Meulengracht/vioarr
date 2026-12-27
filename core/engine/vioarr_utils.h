@@ -29,20 +29,21 @@
 
 #if defined(MOLLENOS)
 //#define __TRACE
-//#define VIOARR_TRACEMODE
-#define VIOARR_LAUNCHER "heimdall.run"
-//#define VIOARR_REVERSE_FB_BLIT // must be given to asm aswell
 
 #include <ddk/utils.h>
 #include <threads.h>
 
-#define vioarr_utils_trace TRACE
-#define vioarr_utils_error ERROR
-#define VISTR(str)         str
+#define vioarr_utils_trace   TRACE
+#define vioarr_utils_notice  NOTICE
+#define vioarr_utils_warning WARNING
+#define vioarr_utils_error   ERROR
+#define VISTR(str)           str
 #elif defined(_WIN32)
 #include <stdio.h>
 
 #define vioarr_utils_trace(...) fprintf (stdout, __VA_ARGS__)
+#define vioarr_utils_notice(...) fprintf (stdout, __VA_ARGS__)
+#define vioarr_utils_warning(...) fprintf (stderr, __VA_ARGS__)
 #define vioarr_utils_error(...) fprintf (stderr, __VA_ARGS__)
 #define VISTR(str)              str "\n"
 
@@ -56,6 +57,8 @@
 #include <threads.h>
 
 #define vioarr_utils_trace(...) fprintf (stdout, __VA_ARGS__)
+#define vioarr_utils_notice(...) fprintf (stdout, __VA_ARGS__)
+#define vioarr_utils_warning(...) fprintf (stderr, __VA_ARGS__)
 #define vioarr_utils_error(...) fprintf (stderr, __VA_ARGS__)
 #define VISTR(str)              str "\n"
 

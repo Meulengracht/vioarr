@@ -27,6 +27,7 @@
 
 #ifdef MOLLENOS
 #include <os/osdefs.h>
+typedef uuid_t UUId_t;
 #else
 typedef unsigned int UUId_t;
 #endif

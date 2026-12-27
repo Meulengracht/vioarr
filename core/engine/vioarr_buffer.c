@@ -56,7 +56,7 @@ int vioarr_buffer_create(uint32_t id, vioarr_memory_pool_t* pool, int poolIndex,
     
     buffer->id         = id;
     buffer->pool       = pool;
-    buffer->references = ATOMIC_VAR_INIT(1);
+    atomic_init(&buffer->references, 1);
     buffer->width      = width;
     buffer->height     = height;
     buffer->format     = format;

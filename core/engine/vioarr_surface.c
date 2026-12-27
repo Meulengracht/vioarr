@@ -27,6 +27,7 @@
 #include "vioarr_screen.h"
 #include "vioarr_region.h"
 #include "vioarr_renderer.h"
+#include "vioarr_canvas.h"
 #include "vioarr_buffer.h"
 #include "vioarr_objects.h"
 #include "vioarr_manager.h"
@@ -50,8 +51,8 @@ typedef struct vioarr_surface_properties {
 } vioarr_surface_properties_t;
 
 typedef struct vioarr_surface_backbuffer {
-    int              resource_id;
-    vioarr_buffer_t* content;
+    vioarr_texture_t* texture;
+    vioarr_buffer_t*  content;
 } vioarr_surface_backbuffer_t;
 
 typedef struct vioarr_surface {
@@ -84,13 +85,13 @@ typedef struct vioarr_surface {
 
 static int  __initialize_surface_properties(vioarr_surface_properties_t* properties);
 static void __cleanup_surface_properties(vioarr_surface_properties_t* properties);
-static void __cleanup_surface_backbuffer(vcontext_t* context, vioarr_surface_backbuffer_t* backbuffer);
+static void __cleanup_surface_backbuffer(vioarr_canvas_t* canvas, vioarr_surface_backbuffer_t* backbuffer);
 static void __swap_properties(vioarr_surface_t* surface);
-static void __update_surface(vcontext_t* context, vioarr_surface_t* surface);
-static int  __swap_backbuffer(vcontext_t* context, vioarr_surface_t* surface);
-static void __refresh_content(vcontext_t* context, vioarr_surface_t* surface);
-static void __render_drop_shadow(vcontext_t* context, vioarr_surface_t* surface);
-static void __render_content(vcontext_t* context, vioarr_surface_t* surface);
+static void __update_surface(vioarr_surface_t* surface);
+static int  __swap_backbuffer(vioarr_canvas_t* canvas, vioarr_surface_t* surface);
+static void __refresh_content(vioarr_surface_t* surface);
+static void __render_drop_shadow(vioarr_canvas_t* canvas, vioarr_surface_t* surface, int x, int y);
+static void __render_content(vioarr_canvas_t* canvas, vioarr_surface_t* surface, int x, int y);
 static void __remove_child(vioarr_surface_t* surface, vioarr_surface_t* child);
 static void __make_orphan(vioarr_surface_t* surface);
 
@@ -161,7 +162,7 @@ int vioarr_surface_create(int client, uint32_t id, vioarr_screen_t* screen, int 
     return 0;
 }
 
-void vioarr_surface_free(vcontext_t* context, vioarr_surface_t* surface)
+void vioarr_surface_free(vioarr_canvas_t* canvas, vioarr_surface_t* surface)
 {
     vioarr_surface_t* itr;
 
@@ -179,8 +180,8 @@ void vioarr_surface_free(vcontext_t* context, vioarr_surface_t* surface)
 
     __cleanup_surface_properties(&surface->properties[0]);
     __cleanup_surface_properties(&surface->properties[1]);
-    __cleanup_surface_backbuffer(context, &surface->backbuffers[0]);
-    __cleanup_surface_backbuffer(context, &surface->backbuffers[1]);
+    __cleanup_surface_backbuffer(canvas, &surface->backbuffers[0]);
+    __cleanup_surface_backbuffer(canvas, &surface->backbuffers[1]);
 
     free(surface->dirt);
     free(surface->dimensions);
@@ -209,8 +210,11 @@ void vioarr_surface_destroy(vioarr_surface_t* surface)
     }
 
     // handle freeing of resources later as the renderer thread
-    // could still be reading
-    vioarr_renderer_queue_cleanup(vioarr_screen_renderer(surface->screen), surface);
+    // could still be reading. If nothing is drawn any more, the screen
+    // and all textures are gone, and the rest is freed right here
+    if (vioarr_engine_queue_cleanup(surface)) {
+        vioarr_surface_free(NULL, surface);
+    }
 }
 
 int vioarr_surface_add_child(vioarr_surface_t* parent, vioarr_surface_t* child, int x, int y)
@@ -299,8 +303,8 @@ void vioarr_surface_set_buffer(vioarr_surface_t* surface, vioarr_buffer_t* conte
         vioarr_buffer_acquire(content);
     }
 
-    PENDING_BACKBUFFER(surface).content     = content;
-    PENDING_BACKBUFFER(surface).resource_id = -1;
+    PENDING_BACKBUFFER(surface).content = content;
+    PENDING_BACKBUFFER(surface).texture = NULL;
 
     surface->swap_backbuffers = 1;
     vioarr_rwlock_w_unlock(&surface->lock);
@@ -639,9 +643,11 @@ int vioarr_surface_visible(vioarr_surface_t* surface)
     return visible;
 }
 
-void vioarr_surface_render(vcontext_t* context, vioarr_surface_t* surface)
+void vioarr_surface_render(vioarr_canvas_t* canvas, vioarr_surface_t* surface, int originX, int originY)
 {
     vioarr_region_t* region;
+    int              x;
+    int              y;
 
     if (!surface) {
         return;
@@ -651,77 +657,94 @@ void vioarr_surface_render(vcontext_t* context, vioarr_surface_t* surface)
     //    surface->id, vioarr_region_x(surface->dimensions),
     //    vioarr_region_y(surface->dimensions));
     vioarr_rwlock_r_lock(&surface->lock);
-    if (!__swap_backbuffer(context, surface)) {
+    if (!__swap_backbuffer(canvas, surface)) {
         vioarr_rwlock_r_unlock(&surface->lock);
         return;
     }
 
-    __update_surface(context, surface);
+    __update_surface(surface);
     region = __get_active_region(surface);
-#ifdef VIOARR_BACKEND_NANOVG
-    nvgSave(context);
-    nvgTranslate(context, 
-        (float)vioarr_region_x(region),
-        (float)vioarr_region_y(region)
-    );
-#endif
+    x      = originX + vioarr_region_x(region);
+    y      = originY + vioarr_region_y(region);
 
     if (ACTIVE_BACKBUFFER(surface).content) {
         //vioarr_utils_trace(VISTR("[vioarr_surface_render] rendering content"));
         if (!vioarr_region_is_zero(ACTIVE_PROPERTIES(surface).drop_shadow)) {
-            __render_drop_shadow(context, surface);
+            __render_drop_shadow(canvas, surface, x, y);
         }
-        __render_content(context, surface);
+        __render_content(canvas, surface, x, y);
     }
 
     if (ACTIVE_PROPERTIES(surface).children) {
         vioarr_surface_t* child = ACTIVE_PROPERTIES(surface).children;
         while (child) {
-            vioarr_surface_render(context, child);
+            vioarr_surface_render(canvas, child, x, y);
             child = child->link;
         }
     }
     vioarr_rwlock_r_unlock(&surface->lock);
-
-#ifdef VIOARR_BACKEND_NANOVG
-    nvgRestore(context);
-#endif
 }
 
-static void __update_surface(NVGcontext* context, vioarr_surface_t* surface)
+static void __update_surface(vioarr_surface_t* surface)
 {
     //vioarr_utils_trace(VISTR("[__update_surface]"));
-    __refresh_content(context, surface);
+    __refresh_content(surface);
     if (atomic_exchange(&surface->frame_requested, 0)) {
         wm_surface_event_frame_single(vioarr_get_server_handle(), surface->client, surface->id);
     }
     //vioarr_utils_trace(VISTR("[__update_surface] is visible: %i"), surface->visible);
 }
 
-#ifdef VIOARR_BACKEND_NANOVG
-static int __nvg_flags(vioarr_buffer_t* buffer)
+/**
+ * Copies the whole buffer into its texture.
+ */
+static int __upload_buffer(vioarr_texture_t* texture, vioarr_buffer_t* buffer)
 {
-    unsigned int bufferFlags = vioarr_buffer_flags(buffer);
-    int          nvgFlags = 0;
+    vioarr_rect_t rectangle = {
+        .x      = 0,
+        .y      = 0,
+        .width  = vioarr_buffer_width(buffer),
+        .height = vioarr_buffer_height(buffer)
+    };
 
-    if (bufferFlags & 0x1) {
-        nvgFlags |= NVG_IMAGE_FLIPY;
-    }
-
-    switch (vioarr_buffer_format(buffer)) {
-        case WM_PIXEL_FORMAT_X8R8G8B8: nvgFlags |= NVG_IMAGE_PREMULTIPLIED; break;
-        case WM_PIXEL_FORMAT_X8B8G8R8: nvgFlags |= NVG_IMAGE_PREMULTIPLIED; break;
-        default: break;
-    }
-
-    return nvgFlags;
+    // The buffer does not keep the stride that the client declared, so its rows are
+    // taken to follow each other without a gap.
+    return vioarr_texture_update(texture, &rectangle, vioarr_buffer_data(buffer), rectangle.width * 4);
 }
-#endif
+
+/**
+ * Creates a texture with the content of the buffer. Returns NULL on failure.
+ */
+static vioarr_texture_t* __create_buffer_texture(vioarr_canvas_t* canvas, vioarr_buffer_t* buffer)
+{
+    vioarr_texture_t* texture;
+    unsigned int      flags = 0;
+
+    if (vioarr_buffer_flags(buffer) & 0x1) {
+        flags |= VIOARR_TEXTURE_FLIP_Y;
+    }
+
+    texture = vioarr_texture_create(canvas, vioarr_buffer_width(buffer), vioarr_buffer_height(buffer),
+        vioarr_buffer_format(buffer), flags);
+    if (!texture) {
+        vioarr_utils_error(VISTR("__create_buffer_texture failed to create a texture for buffer %u"),
+            vioarr_buffer_id(buffer));
+        return NULL;
+    }
+
+    if (__upload_buffer(texture, buffer)) {
+        vioarr_utils_error(VISTR("__create_buffer_texture failed to upload buffer %u"),
+            vioarr_buffer_id(buffer));
+        vioarr_texture_destroy(canvas, texture);
+        return NULL;
+    }
+    return texture;
+}
 
 /**
  * Returns whether or not the surface is visible
  */
-static int __swap_backbuffer(NVGcontext* context, vioarr_surface_t* surface)
+static int __swap_backbuffer(vioarr_canvas_t* canvas, vioarr_surface_t* surface)
 {
     int visible;
 
@@ -735,14 +758,9 @@ static int __swap_backbuffer(NVGcontext* context, vioarr_surface_t* surface)
 
     // initialize the new content
     if (PENDING_BACKBUFFER(surface).content) {
-#ifdef VIOARR_BACKEND_NANOVG
-        PENDING_BACKBUFFER(surface).resource_id = nvgCreateImageRGBA(context,
-            vioarr_buffer_width(PENDING_BACKBUFFER(surface).content), 
-            vioarr_buffer_height(PENDING_BACKBUFFER(surface).content),
-            __nvg_flags(PENDING_BACKBUFFER(surface).content), 
-            (const uint8_t*)vioarr_buffer_data(PENDING_BACKBUFFER(surface).content));
-#endif
-        if (PENDING_BACKBUFFER(surface).resource_id < 0) {
+        PENDING_BACKBUFFER(surface).texture = __create_buffer_texture(canvas,
+            PENDING_BACKBUFFER(surface).content);
+        if (!PENDING_BACKBUFFER(surface).texture) {
             vioarr_utils_error(VISTR("__swap_backbuffer failed to initialize new backbuffer"));
             return surface->visible;
         }
@@ -755,12 +773,10 @@ static int __swap_backbuffer(NVGcontext* context, vioarr_surface_t* surface)
     
     // cleanup the old
     if (ACTIVE_BACKBUFFER(surface).content) {
-#ifdef VIOARR_BACKEND_NANOVG
-        nvgDeleteImage(context, ACTIVE_BACKBUFFER(surface).resource_id);
-#endif
+        vioarr_texture_destroy(canvas, ACTIVE_BACKBUFFER(surface).texture);
         vioarr_buffer_destroy(ACTIVE_BACKBUFFER(surface).content);
         ACTIVE_BACKBUFFER(surface).content = NULL;
-        ACTIVE_BACKBUFFER(surface).resource_id = -1;
+        ACTIVE_BACKBUFFER(surface).texture = NULL;
     }
 
     // notify the manager of this update
@@ -772,15 +788,15 @@ static int __swap_backbuffer(NVGcontext* context, vioarr_surface_t* surface)
     return surface->visible;
 }
 
-static void __refresh_content(NVGcontext* context, vioarr_surface_t* surface)
+static void __refresh_content(vioarr_surface_t* surface)
 {
     if (!vioarr_region_is_zero(surface->dirt)) {
-        vioarr_buffer_t* buffer     = ACTIVE_BACKBUFFER(surface).content;
-        int              resourceId = ACTIVE_BACKBUFFER(surface).resource_id;
+        vioarr_buffer_t* buffer = ACTIVE_BACKBUFFER(surface).content;
         if (buffer) {
-#ifdef VIOARR_BACKEND_NANOVG
-            nvgUpdateImage(context, resourceId, (const uint8_t*)vioarr_buffer_data(buffer));
-#endif
+            if (__upload_buffer(ACTIVE_BACKBUFFER(surface).texture, buffer)) {
+                vioarr_utils_error(VISTR("__refresh_content failed to upload buffer %u"),
+                    vioarr_buffer_id(buffer));
+            }
             wm_buffer_event_release_single(vioarr_get_server_handle(), surface->client, vioarr_buffer_id(buffer));
         }
 
@@ -815,39 +831,38 @@ static void __swap_properties(vioarr_surface_t* surface)
     }
 }
 
-static void __render_content(vcontext_t* context, vioarr_surface_t* surface)
+static void __render_content(vioarr_canvas_t* canvas, vioarr_surface_t* surface, int x, int y)
 {
-    float    width        = (float)vioarr_region_width(surface->dimensions);
-    float    height       = (float)vioarr_region_height(surface->dimensions);
-#ifdef VIOARR_BACKEND_NANOVG
-    NVGpaint stream_paint = nvgImagePattern(context, 0.0f, 0.0f, width, height, 0.0f, 
-        ACTIVE_BACKBUFFER(surface).resource_id, 1.0f);
-    nvgBeginPath(context);
-    nvgRect(context, 0.0f, 0.0f, width, height);
-    nvgFillPaint(context, stream_paint);
-    nvgFill(context);
-#endif
+    vioarr_rect_t target = {
+        .x      = x,
+        .y      = y,
+        .width  = vioarr_region_width(surface->dimensions),
+        .height = vioarr_region_height(surface->dimensions)
+    };
+    vioarr_canvas_draw_texture(canvas, ACTIVE_BACKBUFFER(surface).texture, &target, 1.0f);
 }
 
-static void __render_drop_shadow(vcontext_t* context, vioarr_surface_t* surface)
+/**
+ * The drop shadow region is relative to the surface. Its position is where the shadow area
+ * starts, and its size is how much larger than the surface the area is.
+ */
+static void __render_drop_shadow(vioarr_canvas_t* canvas, vioarr_surface_t* surface, int x, int y)
 {
-    float    width        = (float)vioarr_region_width(surface->dimensions);
-    float    height       = (float)vioarr_region_height(surface->dimensions);
-#ifdef VIOARR_BACKEND_NANOVG
-	NVGpaint shadow_paint = nvgBoxGradient(context, 0, 0 + 2.0f, width, height, 
-	    ACTIVE_PROPERTIES(surface).corner_radius * 2, 10, nvgRGBA(0, 0, 0, 128), nvgRGBA(0, 0, 0, 0));
-	nvgBeginPath(context);
-	//nvgRect(context, -10, -10, width + 20, height + 30);
-	//nvgRoundedRect(context, 0, 0, surface->width, surface->height, surface->properties.corner_radius);
-	nvgRect(context, 
-        (float)vioarr_region_x(ACTIVE_PROPERTIES(surface).drop_shadow),
-        (float)vioarr_region_y(ACTIVE_PROPERTIES(surface).drop_shadow),
-        width + (float)vioarr_region_width(ACTIVE_PROPERTIES(surface).drop_shadow),
-        height + (float)vioarr_region_height(ACTIVE_PROPERTIES(surface).drop_shadow));
-	nvgPathWinding(context, NVG_HOLE);
-	nvgFillPaint(context, shadow_paint);
-	nvgFill(context);
-#endif
+    vioarr_region_t* shadow = ACTIVE_PROPERTIES(surface).drop_shadow;
+    vioarr_rect_t    window = {
+        .x      = x,
+        .y      = y,
+        .width  = vioarr_region_width(surface->dimensions),
+        .height = vioarr_region_height(surface->dimensions)
+    };
+    vioarr_rect_t    area = {
+        .x      = x + vioarr_region_x(shadow),
+        .y      = y + vioarr_region_y(shadow),
+        .width  = window.width + vioarr_region_width(shadow),
+        .height = window.height + vioarr_region_height(shadow)
+    };
+    vioarr_canvas_draw_shadow(canvas, &window, &area,
+        (float)(ACTIVE_PROPERTIES(surface).corner_radius * 2));
 }
 
 static int __initialize_surface_properties(vioarr_surface_properties_t* properties)
@@ -870,10 +885,12 @@ static void __cleanup_surface_properties(vioarr_surface_properties_t* properties
     }
 }
 
-static void __cleanup_surface_backbuffer(vcontext_t* context, vioarr_surface_backbuffer_t* backbuffer)
+static void __cleanup_surface_backbuffer(vioarr_canvas_t* canvas, vioarr_surface_backbuffer_t* backbuffer)
 {
     if (backbuffer->content) {
-        nvgDeleteImage(context, backbuffer->resource_id);
+        if (canvas) {
+            vioarr_texture_destroy(canvas, backbuffer->texture);
+        }
         vioarr_buffer_destroy(backbuffer->content);
     }
 }

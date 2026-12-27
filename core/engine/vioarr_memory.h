@@ -27,7 +27,7 @@
 
 #if defined(MOLLENOS)
 #include <os/osdefs.h>
-typedef UUId_t mhandle_t;
+typedef uuid_t mhandle_t;
 #elif defined(_WIN32)
 
 

@@ -26,7 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include <glad.h>
+// The engine calls no GL, so GLFW must not include a GL header
+#define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
 #include "../vioarr_manager.h"
@@ -93,6 +94,14 @@ int vioarr_engine_initialize(void)
 void vioarr_engine_request_redraw(void)
 {
     atomic_store_explicit(&render_sync.update, 1, memory_order_relaxed);
+}
+
+int vioarr_engine_queue_cleanup(vioarr_surface_t* surface)
+{
+    // the screen is never freed here
+    vioarr_renderer_queue_cleanup(vioarr_screen_renderer(primary_screen), surface);
+    vioarr_engine_request_redraw();
+    return 0;
 }
 
 int vioarr_engine_x_minimum(void)
@@ -165,7 +174,7 @@ static int vioarr_engine_update(void* context)
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 
 #ifdef __APPLE__
-    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
 #endif
 
     vioarr_utils_trace(VISTR("vioarr_engine_update initializing screens"));
@@ -190,7 +199,8 @@ static int vioarr_engine_update(void* context)
             continue;
         }
         render_sync.last_update = clock();
-        vioarr_screen_frame(primary_screen);
+        vioarr_renderer_render(vioarr_screen_renderer(primary_screen));
+        (void)vioarr_screen_show(primary_screen);
     }
     return 0;
 }
